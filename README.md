@@ -15,7 +15,15 @@ where it is, when it starts, and which worlds you've already checked.
 - **Combat overlays**: highlights gangsters and the gang boss, with separate colours for
   dangerous, safe, and unknown bosses
 - **Intelligence drops**: highlights dropped intelligence and shows a despawn timer
+- **Favourite worlds**: star any world in the panel (or list them in the settings) to pin it in
+  a Favourites section with its own Hop button
 - **Timers**: infoboxes counting down to the meeting start and item despawn
+- **Spawn alert**: a notification when the panel's Spawns countdown reaches a set number of
+  minutes (1 by default; 0 alerts as the meeting starts)
+- **Spawn prediction**: wait at the meeting spot as the gangsters appear and the plugin records
+  the spawn. After two spawns it knows the real interval for your login session and predicts the
+  next spawn and when the notice board will update. **Reset** discards a missed or bad spawn, and
+  logging out starts a fresh session
 - **Filtering**: track only the areas you care about (Arceuus, Hosidius, Lovakengj,
   Piscarilius, Shayzien, or elsewhere), multicombat-only mode, and safe-worlds-only mode
 - **Share codes**: **Copy code** puts the current meeting and everyone's world scouting on

@@ -17,6 +17,9 @@ import com.tzjakejad.intelligencegathering.nav.SceneOverlay;
 import com.tzjakejad.intelligencegathering.nav.WorldMapController;
 import com.tzjakejad.intelligencegathering.rewards.XpRewardLock;
 import com.tzjakejad.intelligencegathering.timer.MeetingTimers;
+import com.tzjakejad.intelligencegathering.timer.SpawnAlert;
+import com.tzjakejad.intelligencegathering.timer.SpawnObserver;
+import com.tzjakejad.intelligencegathering.timer.SpawnPredictor;
 import com.tzjakejad.intelligencegathering.ui.IntelligenceGatheringController;
 import com.tzjakejad.intelligencegathering.ui.IntelligenceGatheringPanel;
 import java.awt.Color;
@@ -25,6 +28,7 @@ import java.awt.RenderingHints;
 import java.awt.image.BufferedImage;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -37,6 +41,7 @@ import lombok.extern.slf4j.Slf4j;
 import net.runelite.api.Client;
 import net.runelite.api.GameState;
 import net.runelite.api.NPC;
+import net.runelite.api.Player;
 import net.runelite.api.Tile;
 import net.runelite.api.coords.WorldPoint;
 import net.runelite.api.events.GameStateChanged;
@@ -47,6 +52,7 @@ import net.runelite.api.events.MenuOptionClicked;
 import net.runelite.api.events.NpcDespawned;
 import net.runelite.api.events.NpcSpawned;
 import net.runelite.api.events.WidgetLoaded;
+import net.runelite.api.events.WorldChanged;
 import net.runelite.api.gameval.InterfaceID;
 import net.runelite.api.gameval.ItemID;
 import net.runelite.api.widgets.Widget;
@@ -133,6 +139,15 @@ public class IntelligenceGatheringPlugin extends Plugin implements IntelligenceG
 	@Inject
 	private ShareCode shareCode;
 
+	@Inject
+	private SpawnPredictor spawnPredictor;
+
+	@Inject
+	private SpawnObserver spawnObserver;
+
+	@Inject
+	private SpawnAlert spawnAlert;
+
 	@Getter
 	private volatile CurrentMeeting currentMeeting;
 
@@ -159,6 +174,20 @@ public class IntelligenceGatheringPlugin extends Plugin implements IntelligenceG
 	private static final Pattern NO_MEETING = Pattern.compile(
 		"\\b(no|not|none|nothing|never|empty|quiet|aren't|isn't|haven't|hasn't|don't)\\b",
 		Pattern.CASE_INSENSITIVE);
+
+	/**
+	 * How far an observed spawn may land from the board's countdown and still be this meeting. The
+	 * board counts in whole minutes, so a genuine spawn lands within about a minute of it; anything
+	 * further out is a gangster that wandered into view, not the meeting starting.
+	 */
+	private static final long SPAWN_MATCH_WINDOW_MS = 3 * 60_000L;
+
+	/**
+	 * OSRS worlds are numbered from 301, and three digits today; anything outside this range in the
+	 * setting is a typo, such as a letter O read as a separator.
+	 */
+	private static final int MIN_WORLD = 301;
+	private static final int MAX_WORLD = 9999;
 
 	/**
 	 * Last board read the tracking filters discarded, kept only so the panel can say why it is empty.
@@ -260,6 +289,8 @@ public class IntelligenceGatheringPlugin extends Plugin implements IntelligenceG
 		bosses.clear();
 		intelTiles.clear();
 		lastWorld = -1;
+		spawnObserver.onSceneReset();
+		spawnPredictor.reset();
 		intelIcon = null;
 		panel = null;
 		navButton = null;
@@ -282,6 +313,15 @@ public class IntelligenceGatheringPlugin extends Plugin implements IntelligenceG
 			gangsters.clear();
 			bosses.clear();
 			intelTiles.clear();
+			spawnObserver.onSceneReset();
+		}
+
+		// The prediction is per login session, so logging out discards it. Hops and reconnects
+		// keep it: they never pass through the login screen.
+		if (state == GameState.LOGIN_SCREEN && spawnPredictor.getSpawnsSeen() > 0)
+		{
+			spawnPredictor.reset();
+			refreshPanel();
 		}
 	}
 
@@ -305,6 +345,7 @@ public class IntelligenceGatheringPlugin extends Plugin implements IntelligenceG
 		if (meeting != null && meeting.rotationEndMs() <= System.currentTimeMillis())
 		{
 			clearMeeting();
+			observePlayer();
 			return;
 		}
 
@@ -315,6 +356,8 @@ public class IntelligenceGatheringPlugin extends Plugin implements IntelligenceG
 		}
 
 		meetingTimers.update(meeting, config, this, markerIcon, despawnIcon());
+		spawnAlert.check(meeting, config, System.currentTimeMillis());
+		observePlayer();
 
 		// The panel's own 1s ticker keeps the countdowns fresh; a full rebuild is only needed when
 		// the world changes (hop list "here" marker and Hop button enablement follow the world).
@@ -324,6 +367,26 @@ public class IntelligenceGatheringPlugin extends Plugin implements IntelligenceG
 			lastWorld = world;
 			refreshPanel();
 		}
+	}
+
+	/**
+	 * A hop from the login screen changes the world with no game ticks to notice it, which left
+	 * the panel's "here" markers, Hop buttons and "+ Current" button stale until the next login.
+	 */
+	@Subscribe
+	public void onWorldChanged(WorldChanged event)
+	{
+		refreshPanel();
+	}
+
+	/**
+	 * Hand the spawn observer where the player stands at the end of this tick. Runs on every tick,
+	 * after everything else, so the spawns delivered before the next tick are judged against it.
+	 */
+	private void observePlayer()
+	{
+		Player player = client.getLocalPlayer();
+		spawnObserver.onTick(player == null ? null : player.getWorldLocation());
 	}
 
 	@Subscribe
@@ -430,6 +493,8 @@ public class IntelligenceGatheringPlugin extends Plugin implements IntelligenceG
 			rotationLogger.log(result.getLocation().getId());
 		}
 
+		learnBoardLead(result.getMinutesUntil());
+
 		// An untracked location still gets its rotation row logged above (the CSV records what was
 		// observed, not what was followed) — it just isn't shown or navigated to.
 		// This is the one gate between a row reaching rotations.csv and the panel updating, so it
@@ -455,6 +520,28 @@ public class IntelligenceGatheringPlugin extends Plugin implements IntelligenceG
 			log.warn("Notice board matched only fuzzily to {}", result.getLocation().getId());
 		}
 		return true;
+	}
+
+	/**
+	 * The board can only show a countdown it has already posted, so the longest one ever read is a
+	 * lower bound on how far ahead it posts. Erring short is the safe side: a predicted board update
+	 * that is too late only means the board has already flipped when the player gets there.
+	 * Counted for every read, filtered or not, since the lead does not depend on location.
+	 */
+	private void learnBoardLead(Integer minutesUntil)
+	{
+		if (minutesUntil == null)
+		{
+			return;
+		}
+		// Clamped to a rotation: nothing can be posted more than one cycle ahead, and an inflated
+		// value would be sticky because only a larger read ever replaces it.
+		int minutes = Math.min(minutesUntil, (int) (CurrentMeeting.ROTATION_MS / 60_000L));
+		if (minutes > config.learnedBoardLead())
+		{
+			config.setLearnedBoardLead(minutes);
+			log.debug("Learned notice board lead: {} minutes", minutes);
+		}
 	}
 
 	/** Board countdown resolved to an absolute time; absent means the meeting is already due. */
@@ -535,9 +622,12 @@ public class IntelligenceGatheringPlugin extends Plugin implements IntelligenceG
 
 	private void refreshPanel()
 	{
-		if (panel != null)
+		// Read once: shutDown clears the field on the Swing thread while this can run on the client
+		// thread.
+		IntelligenceGatheringPanel current = panel;
+		if (current != null)
 		{
-			panel.refresh();
+			current.refresh();
 		}
 	}
 
@@ -679,6 +769,10 @@ public class IntelligenceGatheringPlugin extends Plugin implements IntelligenceG
 				applyWorldMapMarker();
 				break;
 			case "safeWorldsOnly":
+			case "favouriteWorlds":
+			case "showSpawnPrediction":
+			case "boardLeadMinutes":
+			case "learnedBoardLead":
 				refreshPanel();
 				break;
 			case "multiCombatOnly":
@@ -720,10 +814,53 @@ public class IntelligenceGatheringPlugin extends Plugin implements IntelligenceG
 		{
 			bosses.add(npc);
 			applyBossGender(gangIds.bossGender(id));
+			observeSpawn(npc);
 		}
 		else if (gangIds.isGangster(id))
 		{
 			gangsters.add(npc);
+			observeSpawn(npc);
+		}
+	}
+
+	/**
+	 * Feed the spawn prediction from a gang NPC that genuinely just appeared as the current meeting
+	 * started. Every gangster in the meeting arrives on the same tick, so the first one through
+	 * records the spawn and the observer turns the rest away as repeats of the same meeting.
+	 */
+	private void observeSpawn(NPC npc)
+	{
+		CurrentMeeting meeting = currentMeeting;
+		if (meeting == null)
+		{
+			return;
+		}
+
+		WorldPoint at = npc.getWorldLocation();
+		WorldPoint anchor = meeting.getLocation().getWorldPoint();
+		long now = System.currentTimeMillis();
+		long offset = now - meeting.getScheduledAppearanceMs();
+		// Checked first, so gang NPCs seen outside the window (the previous meeting's, say) never
+		// count towards this meeting having already started.
+		if (Math.abs(offset) > SPAWN_MATCH_WINDOW_MS)
+		{
+			if (spawnObserver.isFreshSpawn(at, anchor))
+			{
+				log.debug("Gang NPC appeared {}s off the board's countdown; not counting it as the spawn", offset / 1000);
+			}
+			return;
+		}
+
+		if (!spawnObserver.isMeetingStart(at, anchor, meeting.getScheduledAppearanceMs()))
+		{
+			return;
+		}
+
+		if (spawnPredictor.recordSpawn(now))
+		{
+			log.info("Watched the {} meeting spawn ({}s from the board's countdown); {} spawns this session",
+				meeting.getLocation().getId(), offset / 1000, spawnPredictor.getSpawnsSeen());
+			refreshPanel();
 		}
 	}
 
@@ -944,6 +1081,95 @@ public class IntelligenceGatheringPlugin extends Plugin implements IntelligenceG
 	public void hop(int world)
 	{
 		worldHopper.hop(world);
+	}
+
+	@Override
+	public List<Integer> getFavouriteWorlds()
+	{
+		return new ArrayList<>(parseWorlds(config.favouriteWorlds()));
+	}
+
+	@Override
+	public void toggleFavourite(int world)
+	{
+		LinkedHashSet<Integer> worlds = parseWorlds(config.favouriteWorlds());
+		if (!worlds.remove(world))
+		{
+			worlds.add(world);
+		}
+		StringBuilder sb = new StringBuilder();
+		for (int w : worlds)
+		{
+			if (sb.length() > 0)
+			{
+				sb.append(", ");
+			}
+			sb.append(w);
+		}
+		// Written back normalised; the resulting ConfigChanged refreshes the panel.
+		config.setFavouriteWorlds(sb.toString());
+	}
+
+	/** Favourite worlds in the order they were entered, with duplicates and junk dropped. */
+	private static LinkedHashSet<Integer> parseWorlds(String text)
+	{
+		LinkedHashSet<Integer> worlds = new LinkedHashSet<>();
+		if (text == null)
+		{
+			return worlds;
+		}
+		for (String token : text.split("[^0-9]+"))
+		{
+			if (token.isEmpty() || token.length() > 4)
+			{
+				continue;
+			}
+			int world = Integer.parseInt(token);
+			if (world >= MIN_WORLD && world <= MAX_WORLD)
+			{
+				worlds.add(world);
+			}
+		}
+		return worlds;
+	}
+
+	@Override
+	public SpawnPredictor.Prediction getSpawnPrediction()
+	{
+		return spawnPredictor.predict(System.currentTimeMillis(), getBoardLeadMinutes() * 60_000L);
+	}
+
+	@Override
+	public boolean isSpawnPredictionShown()
+	{
+		return config.showSpawnPrediction();
+	}
+
+	@Override
+	public int getBoardLeadMinutes()
+	{
+		int set = config.boardLeadMinutes();
+		if (set > 0)
+		{
+			return set;
+		}
+		// The board counts in whole minutes and may round up, so the longest countdown read can
+		// overstate the lead by up to a minute. Taking it off keeps the prediction on the safe side:
+		// a board update predicted late, never one predicted before the board has changed.
+		return Math.max(0, config.learnedBoardLead() - 1);
+	}
+
+	@Override
+	public boolean isBoardLeadLearned()
+	{
+		return config.boardLeadMinutes() == 0;
+	}
+
+	@Override
+	public void resetSpawnPrediction()
+	{
+		spawnPredictor.reset();
+		refreshPanel();
 	}
 
 	@Provides

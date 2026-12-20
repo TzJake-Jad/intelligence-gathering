@@ -7,6 +7,9 @@ import net.runelite.client.config.Config;
 import net.runelite.client.config.ConfigGroup;
 import net.runelite.client.config.ConfigItem;
 import net.runelite.client.config.ConfigSection;
+import net.runelite.client.config.Notification;
+import net.runelite.client.config.Range;
+import net.runelite.client.config.Units;
 
 @ConfigGroup(IntelligenceGatheringConfig.GROUP)
 public interface IntelligenceGatheringConfig extends Config
@@ -35,23 +38,30 @@ public interface IntelligenceGatheringConfig extends Config
 	String combatSection = "combat";
 
 	@ConfigSection(
-		name = "Timers",
-		description = "Rotation and despawn infoboxes",
+		name = "Worlds",
+		description = "Favourite worlds pinned to the side panel",
 		position = 3
+	)
+	String worldsSection = "worlds";
+
+	@ConfigSection(
+		name = "Timers",
+		description = "Countdowns, spawn alert and spawn prediction",
+		position = 4
 	)
 	String timersSection = "timers";
 
 	@ConfigSection(
 		name = "Data",
 		description = "Rotation logging",
-		position = 4
+		position = 5
 	)
 	String dataSection = "data";
 
 	@ConfigSection(
 		name = "Rewards",
 		description = "Guards on the reward XP dialog",
-		position = 5
+		position = 6
 	)
 	String rewardsSection = "rewards";
 
@@ -329,6 +339,28 @@ public interface IntelligenceGatheringConfig extends Config
 		return new Color(190, 80, 255);
 	}
 
+	// -------------------------------------------------------------------- Worlds
+
+	@ConfigItem(
+		keyName = "favouriteWorlds",
+		name = "Favourite worlds",
+		description = "World numbers pinned to the side panel, separated by commas or spaces. "
+			+ "You can also star worlds straight from the panel.",
+		section = worldsSection,
+		position = 0
+	)
+	default String favouriteWorlds()
+	{
+		return "";
+	}
+
+	@ConfigItem(
+		keyName = "favouriteWorlds",
+		name = "",
+		description = ""
+	)
+	void setFavouriteWorlds(String worlds);
+
 	// -------------------------------------------------------------------- Timers
 
 	@ConfigItem(
@@ -354,6 +386,78 @@ public interface IntelligenceGatheringConfig extends Config
 	{
 		return true;
 	}
+
+	@ConfigItem(
+		keyName = "spawnNotification",
+		name = "Spawn alert",
+		description = "Notify when the side panel's Spawns countdown reaches the time below",
+		section = timersSection,
+		position = 2
+	)
+	default Notification spawnNotification()
+	{
+		return Notification.ON;
+	}
+
+	@Range(max = 25)
+	@Units(Units.MINUTES)
+	@ConfigItem(
+		keyName = "spawnAlertMinutes",
+		name = "Spawn alert at",
+		description = "Minutes left on the Spawns countdown when the alert fires. 0 alerts as the meeting starts.",
+		section = timersSection,
+		position = 3
+	)
+	default int spawnAlertMinutes()
+	{
+		return 1;
+	}
+
+	@ConfigItem(
+		keyName = "showSpawnPrediction",
+		name = "Spawn prediction",
+		description = "Show the spawn prediction in the side panel. It measures the time between spawns "
+			+ "you watch happen this login, and uses it to predict the next spawn and board update.",
+		section = timersSection,
+		position = 4
+	)
+	default boolean showSpawnPrediction()
+	{
+		return true;
+	}
+
+	@Range(max = 30)
+	@Units(Units.MINUTES)
+	@ConfigItem(
+		keyName = "boardLeadMinutes",
+		name = "Board update lead",
+		description = "How long before a spawn the notice board starts showing that meeting. "
+			+ "0 learns it from the longest countdown you have read on the board.",
+		section = timersSection,
+		position = 5
+	)
+	default int boardLeadMinutes()
+	{
+		return 0;
+	}
+
+	@ConfigItem(
+		keyName = "learnedBoardLead",
+		name = "",
+		description = "",
+		hidden = true
+	)
+	default int learnedBoardLead()
+	{
+		return 0;
+	}
+
+	@ConfigItem(
+		keyName = "learnedBoardLead",
+		name = "",
+		description = ""
+	)
+	void setLearnedBoardLead(int minutes);
 
 	// ---------------------------------------------------------------------- Data
 
