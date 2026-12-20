@@ -4,13 +4,20 @@ import com.tzjakejad.intelligencegathering.model.BossGender;
 import com.tzjakejad.intelligencegathering.model.CurrentMeeting;
 import com.tzjakejad.intelligencegathering.model.OcLocation;
 import com.tzjakejad.intelligencegathering.model.WorldStatus;
+import com.tzjakejad.intelligencegathering.timer.SpawnPredictor;
+import java.awt.BasicStroke;
 import java.awt.BorderLayout;
 import java.awt.Color;
 import java.awt.Component;
+import java.awt.Container;
+import java.awt.Cursor;
 import java.awt.Dimension;
 import java.awt.Font;
+import java.awt.Graphics2D;
 import java.awt.Image;
 import java.awt.Insets;
+import java.awt.Rectangle;
+import java.awt.RenderingHints;
 import java.awt.Toolkit;
 import java.awt.datatransfer.Clipboard;
 import java.awt.datatransfer.DataFlavor;
@@ -18,11 +25,15 @@ import java.awt.datatransfer.StringSelection;
 import java.awt.datatransfer.UnsupportedFlavorException;
 import java.awt.event.MouseAdapter;
 import java.awt.event.MouseEvent;
+import java.awt.event.MouseWheelEvent;
+import java.awt.geom.Path2D;
 import java.awt.image.BufferedImage;
 import java.io.IOException;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import javax.swing.BorderFactory;
 import javax.swing.Box;
 import javax.swing.BoxLayout;
@@ -31,6 +42,11 @@ import javax.swing.JButton;
 import javax.swing.JComponent;
 import javax.swing.JLabel;
 import javax.swing.JPanel;
+import javax.swing.JScrollBar;
+import javax.swing.JScrollPane;
+import javax.swing.ScrollPaneConstants;
+import javax.swing.Scrollable;
+import javax.swing.SwingConstants;
 import javax.swing.SwingUtilities;
 import javax.swing.Timer;
 import javax.swing.border.EmptyBorder;
@@ -43,20 +59,43 @@ import net.runelite.client.util.ImageUtil;
 
 /**
  * Side panel (spec §3.7): a current-meeting card on top (location, directions, live rotation/despawn
- * countdowns, map crop) and a hop list below of worlds seen this cycle, annotated with boss gender
- * and cleared state.
+ * countdowns, map crop), the session's spawn prediction, favourite worlds, and a hop list of worlds
+ * seen this cycle, annotated with boss gender and cleared state.
  */
 public class IntelligenceGatheringPanel extends PluginPanel
 {
 	private static final int IMAGE_SIZE = 185;
-	private static final int CONTENT_WIDTH = 170;
+	/**
+	 * CSS width for wrapped text. Swing's HTML renderer draws CSS pixels about 1.3x wide, so this
+	 * comes out near 195px: inside the 199px a card has to spare once the sidebar's own scrollbar
+	 * takes its 7px. 170 rendered at 220px and clipped the text whenever the sidebar scrolled.
+	 */
+	private static final int CONTENT_WIDTH = 150;
 	private static final int COMBAT_ICON_SIZE = 16;
+	private static final int STAR_SIZE = 12;
+
+	/**
+	 * Rows the hop list shows before it scrolls by itself, so a long session of hopping doesn't
+	 * stretch the panel and push the meeting card and share row apart.
+	 */
+	private static final int HOP_LIST_VISIBLE_ROWS = 8;
+
+	/**
+	 * Side padding. The scrolling wrapper fixes the panel at {@link PluginPanel#PANEL_WIDTH}, which
+	 * leaves exactly enough room for the location screenshot inside the card at this padding.
+	 */
+	private static final int SIDE_PADDING = 8;
 
 	private static final Color SEPARATOR = new Color(60, 60, 60);
 	private static final Color ROW_HOVER = new Color(40, 40, 40);
 	private static final Color OK_GREEN = new Color(90, 190, 90);
 	private static final Color WARN_AMBER = new Color(220, 150, 60);
 	private static final Color DANGER_RED = new Color(210, 70, 70);
+	private static final Color STAR_GOLD = new Color(240, 195, 60);
+	private static final Color STAR_OUTLINE = new Color(120, 120, 120);
+
+	private static final ImageIcon STAR_ON = new ImageIcon(drawStar(true));
+	private static final ImageIcon STAR_OFF = new ImageIcon(drawStar(false));
 
 	private final IntelligenceGatheringController controller;
 	private final SkillIconManager skillIconManager;
@@ -65,7 +104,19 @@ public class IntelligenceGatheringPanel extends PluginPanel
 	private final Map<String, ImageIcon> locationImages = new HashMap<>();
 
 	private final JPanel cardPanel = new JPanel(new BorderLayout());
-	private final JPanel hopContainer = new JPanel();
+	private final JPanel hopContainer = new HopListView();
+	private final JScrollPane hopScroll = new JScrollPane(hopContainer);
+	private final JPanel favouritesContainer = new JPanel();
+	private final JButton addCurrentButton = smallButton("+ Current");
+
+	/** Header and card for the spawn prediction, hidden as a unit when the config turns it off. */
+	private final JPanel predictionSection = new JPanel(new BorderLayout(0, 6));
+	private final JPanel predictionCard = new JPanel();
+	private final JButton resetButton = smallButton("Reset");
+
+	/** Prediction countdowns, rebuilt with the card; null while there is no prediction to show. */
+	private JLabel nextSpawnValue;
+	private JLabel boardValue;
 
 	/** Ticks the live countdowns once a second without rebuilding the whole panel. */
 	private final Timer ticker = new Timer(1000, e -> tick());
@@ -85,13 +136,16 @@ public class IntelligenceGatheringPanel extends PluginPanel
 
 	public IntelligenceGatheringPanel(IntelligenceGatheringController controller, SkillIconManager skillIconManager)
 	{
-		super(false);
+		// Must wrap. An unwrapped PluginPanel reports its whole content height as its minimum size,
+		// and RuneLite won't let the window be shorter than the sidebar's minimum, so a tall panel
+		// (10+ worlds in the hop list was enough) dragged the client off the bottom of the screen.
+		super(true);
 		this.controller = controller;
 		this.skillIconManager = skillIconManager;
 
 		setLayout(new BorderLayout(0, 10));
 		setBackground(ColorScheme.DARK_GRAY_COLOR);
-		setBorder(new EmptyBorder(12, 12, 12, 12));
+		setBorder(new EmptyBorder(12, SIDE_PADDING, 12, SIDE_PADDING));
 
 		cardPanel.setBackground(ColorScheme.DARKER_GRAY_COLOR);
 		cardPanel.setBorder(new EmptyBorder(10, 10, 10, 10));
@@ -99,7 +153,39 @@ public class IntelligenceGatheringPanel extends PluginPanel
 
 		hopContainer.setLayout(new BoxLayout(hopContainer, BoxLayout.Y_AXIS));
 		hopContainer.setBackground(ColorScheme.DARK_GRAY_COLOR);
-		hopContainer.setAlignmentX(Component.LEFT_ALIGNMENT);
+		hopScroll.setAlignmentX(Component.LEFT_ALIGNMENT);
+		hopScroll.setBorder(BorderFactory.createEmptyBorder());
+		hopScroll.setHorizontalScrollBarPolicy(ScrollPaneConstants.HORIZONTAL_SCROLLBAR_NEVER);
+		hopScroll.getViewport().setBackground(ColorScheme.DARK_GRAY_COLOR);
+		// Handled here instead, so the wheel carries on to the sidebar at either end of the list.
+		hopScroll.setWheelScrollingEnabled(false);
+		hopScroll.addMouseWheelListener(this::scrollHopList);
+
+		favouritesContainer.setLayout(new BoxLayout(favouritesContainer, BoxLayout.Y_AXIS));
+		favouritesContainer.setBackground(ColorScheme.DARK_GRAY_COLOR);
+		favouritesContainer.setAlignmentX(Component.LEFT_ALIGNMENT);
+		addCurrentButton.addActionListener(e ->
+		{
+			// Add-only, checked at click time: the button's enabled state dates from the last refresh,
+			// and if the world has changed since, toggling could remove a favourite instead.
+			int world = controller.getCurrentWorld();
+			if (world > 0 && !controller.getFavouriteWorlds().contains(world))
+			{
+				controller.toggleFavourite(world);
+			}
+		});
+
+		predictionCard.setLayout(new BoxLayout(predictionCard, BoxLayout.Y_AXIS));
+		predictionCard.setBackground(ColorScheme.DARKER_GRAY_COLOR);
+		predictionCard.setBorder(new EmptyBorder(8, 10, 8, 10));
+		resetButton.setToolTipText("Forget this login's spawns, e.g. after a missed or bad one");
+		resetButton.addActionListener(e -> controller.resetSpawnPrediction());
+		predictionSection.setBackground(ColorScheme.DARK_GRAY_COLOR);
+		predictionSection.setAlignmentX(Component.LEFT_ALIGNMENT);
+		// The gap below lives inside the section so it disappears with it.
+		predictionSection.setBorder(new EmptyBorder(0, 0, 12, 0));
+		predictionSection.add(sectionHeader("SPAWN PREDICTION", resetButton), BorderLayout.NORTH);
+		predictionSection.add(predictionCard, BorderLayout.CENTER);
 
 		JPanel body = new JPanel();
 		body.setLayout(new BoxLayout(body, BoxLayout.Y_AXIS));
@@ -109,9 +195,14 @@ public class IntelligenceGatheringPanel extends PluginPanel
 		body.add(Box.createRigidArea(new Dimension(0, 10)));
 		body.add(cardPanel);
 		body.add(Box.createRigidArea(new Dimension(0, 12)));
-		body.add(worldsSectionHeader());
+		body.add(predictionSection);
+		body.add(sectionHeader("FAVOURITE WORLDS", addCurrentButton));
 		body.add(Box.createRigidArea(new Dimension(0, 6)));
-		body.add(hopContainer);
+		body.add(favouritesContainer);
+		body.add(Box.createRigidArea(new Dimension(0, 12)));
+		body.add(sectionHeader("WORLDS THIS CYCLE", null));
+		body.add(Box.createRigidArea(new Dimension(0, 6)));
+		body.add(hopScroll);
 		body.add(Box.createRigidArea(new Dimension(0, 12)));
 		body.add(buildShareRow());
 
@@ -161,7 +252,10 @@ public class IntelligenceGatheringPanel extends PluginPanel
 		SwingUtilities.invokeLater(() ->
 		{
 			rebuildCard();
-			rebuildHopList();
+			rebuildPrediction();
+			List<WorldStatus> statuses = controller.getWorldStatuses();
+			rebuildFavourites(statuses);
+			rebuildHopList(statuses, new HashSet<>(controller.getFavouriteWorlds()));
 			copyButton.setEnabled(controller.getCurrentMeeting() != null);
 			revalidate();
 			repaint();
@@ -170,6 +264,12 @@ public class IntelligenceGatheringPanel extends PluginPanel
 
 	/** Refresh only the countdown labels; cheap enough to run every second. */
 	private void tick()
+	{
+		tickMeeting();
+		tickPrediction();
+	}
+
+	private void tickMeeting()
 	{
 		CurrentMeeting meeting = controller.getCurrentMeeting();
 		if (meeting == null || primaryValue == null || rotationValue == null)
@@ -260,7 +360,7 @@ public class IntelligenceGatheringPanel extends PluginPanel
 		lines.add(countdownRow(primaryCaption, primaryValue));
 		lines.add(Box.createRigidArea(new Dimension(0, 4)));
 		lines.add(countdownRow(new JLabel("Rotates"), rotationValue));
-		tick();
+		tickMeeting();
 
 		// Location screenshot (the map crop from the original plugin), same as it displayed it.
 		JLabel image = locationImage(loc);
@@ -273,21 +373,152 @@ public class IntelligenceGatheringPanel extends PluginPanel
 		cardPanel.add(lines, BorderLayout.CENTER);
 	}
 
-	private void rebuildHopList()
+	/**
+	 * The session's spawn prediction: when the next meeting should spawn and when the board should
+	 * start showing it, from the interval between spawns watched this login.
+	 */
+	private void rebuildPrediction()
+	{
+		predictionCard.removeAll();
+		nextSpawnValue = null;
+		boardValue = null;
+
+		boolean shown = controller.isSpawnPredictionShown();
+		predictionSection.setVisible(shown);
+		if (!shown)
+		{
+			return;
+		}
+
+		SpawnPredictor.Prediction prediction = controller.getSpawnPrediction();
+		resetButton.setEnabled(prediction != null);
+		if (prediction == null)
+		{
+			predictionCard.add(wrappedLabel("Wait at the meeting spot as the gangsters appear. "
+				+ "Two spawns measure the time between them."));
+			return;
+		}
+
+		nextSpawnValue = countdownValueLabel();
+		boardValue = countdownValueLabel();
+		boardValue.setToolTipText(boardLeadTooltip());
+
+		JLabel intervalValue = countdownValueLabel();
+		String interval = formatDuration(prediction.getIntervalMs());
+		intervalValue.setText(prediction.isMeasured() ? interval : interval + " (assumed)");
+		intervalValue.setForeground(prediction.isMeasured() ? Color.WHITE : ColorScheme.LIGHT_GRAY_COLOR);
+
+		predictionCard.add(countdownRow(new JLabel("Next spawn"), nextSpawnValue));
+		predictionCard.add(Box.createRigidArea(new Dimension(0, 4)));
+		predictionCard.add(countdownRow(new JLabel("Board updates"), boardValue));
+		predictionCard.add(Box.createRigidArea(new Dimension(0, 4)));
+		predictionCard.add(countdownRow(new JLabel("Interval"), intervalValue));
+		predictionCard.add(Box.createRigidArea(new Dimension(0, 6)));
+
+		int seen = prediction.getSpawnsSeen();
+		predictionCard.add(wrappedLabel(prediction.isMeasured()
+			? "Measured from " + seen + " spawns this login."
+			: "1 spawn seen this login. Watch the next one to measure the interval."));
+		tickPrediction();
+	}
+
+	private void tickPrediction()
+	{
+		if (nextSpawnValue == null || boardValue == null)
+		{
+			return;
+		}
+		SpawnPredictor.Prediction prediction = controller.getSpawnPrediction();
+		if (prediction == null)
+		{
+			// Reset since the last rebuild; the refresh that follows a reset rebuilds the card.
+			return;
+		}
+
+		long now = System.currentTimeMillis();
+		applySpawn(nextSpawnValue, prediction.getNextSpawnMs() - now);
+
+		long boardMs = prediction.getBoardUpdateMs();
+		if (boardMs == 0)
+		{
+			boardValue.setText("unknown");
+			boardValue.setForeground(ColorScheme.LIGHT_GRAY_COLOR);
+		}
+		else if (boardMs <= now)
+		{
+			// The board should already be showing the next meeting.
+			boardValue.setText("updated");
+			boardValue.setForeground(OK_GREEN);
+		}
+		else
+		{
+			applyCountdown(boardValue, boardMs - now, Color.WHITE);
+		}
+	}
+
+	private String boardLeadTooltip()
+	{
+		int lead = controller.getBoardLeadMinutes();
+		if (lead == 0)
+		{
+			return "Read the board while it shows a countdown, or set Board update lead in the settings";
+		}
+		String source = controller.isBoardLeadLearned()
+			? "learned from the longest countdown you've read on the board, less a minute in case it rounds up"
+			: "set in the plugin settings";
+		return "The predicted spawn minus a " + lead + "-minute board lead, " + source;
+	}
+
+	private void rebuildFavourites(List<WorldStatus> cycleStatuses)
+	{
+		favouritesContainer.removeAll();
+
+		Map<Integer, WorldStatus> statuses = new HashMap<>();
+		for (WorldStatus status : cycleStatuses)
+		{
+			statuses.put(status.getWorld(), status);
+		}
+
+		List<Integer> favourites = controller.getFavouriteWorlds();
+		int currentWorld = controller.getCurrentWorld();
+		long cycleStartMs = cycleStartMs();
+
+		boolean canAdd = currentWorld > 0 && !favourites.contains(currentWorld);
+		addCurrentButton.setEnabled(canAdd);
+		addCurrentButton.setToolTipText(canAdd ? "Add world " + currentWorld + " to your favourites" : null);
+
+		if (favourites.isEmpty())
+		{
+			favouritesContainer.add(wrappedLabel("Star a world below, or add the one you're on."));
+			return;
+		}
+
+		boolean first = true;
+		for (int world : favourites)
+		{
+			// Deliberately not filtered by "Safe worlds only": a world pinned by hand stays put, and
+			// its Ranged icon already says the boss is the dangerous one.
+			WorldStatus status = statuses.get(world);
+			if (!first)
+			{
+				favouritesContainer.add(Box.createRigidArea(new Dimension(0, 4)));
+			}
+			favouritesContainer.add(buildHopRow(status != null ? status : new WorldStatus(world),
+				currentWorld, cycleStartMs, true));
+			first = false;
+		}
+	}
+
+	private void rebuildHopList(List<WorldStatus> statuses, Set<Integer> favourites)
 	{
 		hopContainer.removeAll();
 
-		List<WorldStatus> statuses = controller.getWorldStatuses();
 		int currentWorld = controller.getCurrentWorld();
 		long cycleStartMs = cycleStartMs();
 
 		if (statuses.isEmpty())
 		{
-			JLabel empty = new JLabel("No worlds visited yet.");
-			empty.setForeground(ColorScheme.LIGHT_GRAY_COLOR);
-			empty.setFont(FontManager.getRunescapeSmallFont());
-			empty.setAlignmentX(Component.LEFT_ALIGNMENT);
-			hopContainer.add(empty);
+			hopContainer.add(wrappedLabel("No worlds visited yet."));
 			return;
 		}
 
@@ -302,12 +533,106 @@ public class IntelligenceGatheringPanel extends PluginPanel
 			{
 				hopContainer.add(Box.createRigidArea(new Dimension(0, 4)));
 			}
-			hopContainer.add(buildHopRow(status, currentWorld, cycleStartMs));
+			hopContainer.add(buildHopRow(status, currentWorld, cycleStartMs, favourites.contains(status.getWorld())));
 			first = false;
+		}
+
+		if (first)
+		{
+			hopContainer.add(wrappedLabel("Safe worlds only is hiding every world visited so far."));
 		}
 	}
 
-	private JPanel buildHopRow(WorldStatus status, int currentWorld, long cycleStartMs)
+	/**
+	 * Wheel over the hop list scrolls the list while it can, then passes the wheel on to the
+	 * sidebar's own scroll pane. Left to Swing, the list would swallow the wheel even at its ends,
+	 * or with no scrollbar at all, and the sidebar would stop scrolling under the pointer.
+	 */
+	private void scrollHopList(MouseWheelEvent e)
+	{
+		double rotation = e.getPreciseWheelRotation();
+		if (rotation == 0)
+		{
+			return;
+		}
+		int direction = rotation < 0 ? -1 : 1;
+
+		// Shift-wheel is sideways scrolling (a tilt wheel or trackpad swipe sends it too); the list
+		// has nothing to scroll sideways, so it goes to the sidebar like any wheel the list can't use.
+		JScrollBar bar = hopScroll.getVerticalScrollBar();
+		int value = bar.getValue();
+		boolean canScroll = !e.isShiftDown() && bar.isVisible()
+			&& (direction < 0 ? value > bar.getMinimum() : value < bar.getMaximum() - bar.getVisibleAmount());
+		if (canScroll)
+		{
+			int step = e.getScrollType() == MouseWheelEvent.WHEEL_BLOCK_SCROLL
+				? bar.getBlockIncrement(direction)
+				: e.getScrollAmount() * bar.getUnitIncrement(direction);
+			// Trackpads send fractions of a notch; never let one round down to no movement.
+			int delta = (int) Math.round(rotation * step);
+			bar.setValue(value + (delta != 0 ? delta : direction));
+			return;
+		}
+
+		Container sidebar = SwingUtilities.getAncestorOfClass(JScrollPane.class, hopScroll);
+		if (sidebar != null)
+		{
+			sidebar.dispatchEvent(SwingUtilities.convertMouseEvent(hopScroll, e, sidebar));
+		}
+	}
+
+	/**
+	 * The hop list's scrolling view. Rows stretch to the viewport's width rather than sitting at
+	 * their preferred width, and the list asks for the height of {@link #HOP_LIST_VISIBLE_ROWS}
+	 * rows at most, scrolling past that.
+	 */
+	private static final class HopListView extends JPanel implements Scrollable
+	{
+		@Override
+		public Dimension getPreferredScrollableViewportSize()
+		{
+			Insets insets = getInsets();
+			int height = insets.top + insets.bottom;
+			int rows = 0;
+			for (Component child : getComponents())
+			{
+				height += child.getPreferredSize().height;
+				// The gaps between rows are fillers; everything else is a row (or the empty note).
+				if (!(child instanceof Box.Filler) && ++rows == HOP_LIST_VISIBLE_ROWS)
+				{
+					break;
+				}
+			}
+			return new Dimension(getPreferredSize().width, height);
+		}
+
+		@Override
+		public int getScrollableUnitIncrement(Rectangle visibleRect, int orientation, int direction)
+		{
+			// RuneLite's own scrollbars step 16px; match it so the list scrolls like the sidebar.
+			return 16;
+		}
+
+		@Override
+		public int getScrollableBlockIncrement(Rectangle visibleRect, int orientation, int direction)
+		{
+			return orientation == SwingConstants.VERTICAL ? visibleRect.height : visibleRect.width;
+		}
+
+		@Override
+		public boolean getScrollableTracksViewportWidth()
+		{
+			return true;
+		}
+
+		@Override
+		public boolean getScrollableTracksViewportHeight()
+		{
+			return false;
+		}
+	}
+
+	private JPanel buildHopRow(WorldStatus status, int currentWorld, long cycleStartMs, boolean favourite)
 	{
 		boolean isCurrent = status.getWorld() == currentWorld;
 		boolean cleared = cycleStartMs > 0 && status.isClearedThisCycle(cycleStartMs);
@@ -336,9 +661,15 @@ public class IntelligenceGatheringPanel extends PluginPanel
 		worldLabel.setForeground(isCurrent ? Color.WHITE
 			: cleared ? ColorScheme.LIGHT_GRAY_COLOR.darker() : ColorScheme.LIGHT_GRAY_COLOR);
 
+		// Transparent, so the row's hover colour shows through without being repainted here too.
+		JPanel icons = new JPanel(new BorderLayout(4, 0));
+		icons.setOpaque(false);
+		icons.add(starToggle(status.getWorld(), favourite), BorderLayout.WEST);
+		icons.add(dot, BorderLayout.CENTER);
+
 		JPanel left = new JPanel(new BorderLayout(6, 0));
 		left.setBackground(ColorScheme.DARKER_GRAY_COLOR);
-		left.add(dot, BorderLayout.WEST);
+		left.add(icons, BorderLayout.WEST);
 		left.add(worldLabel, BorderLayout.CENTER);
 
 		JPanel rightSide = new JPanel(new BorderLayout(6, 0));
@@ -404,6 +735,74 @@ public class IntelligenceGatheringPanel extends PluginPanel
 		JLabel label = new JLabel(new ImageIcon(scaled));
 		label.setToolTipText(gender.getLabel());
 		return label;
+	}
+
+	/** Click to pin or unpin the world; the config write refreshes the panel. */
+	private JLabel starToggle(int world, boolean favourite)
+	{
+		JLabel star = new JLabel(favourite ? STAR_ON : STAR_OFF);
+		star.setToolTipText(favourite ? "Remove from favourites" : "Add to favourites");
+		star.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
+		star.addMouseListener(new MouseAdapter()
+		{
+			@Override
+			public void mouseClicked(MouseEvent e)
+			{
+				if (SwingUtilities.isLeftMouseButton(e))
+				{
+					controller.toggleFavourite(world);
+				}
+			}
+		});
+		return star;
+	}
+
+	/**
+	 * A five-pointed star, drawn rather than typed: the RuneScape fonts the panel uses have no star
+	 * glyph, so a text star would render as a missing-character box.
+	 */
+	private static BufferedImage drawStar(boolean filled)
+	{
+		BufferedImage img = new BufferedImage(STAR_SIZE, STAR_SIZE, BufferedImage.TYPE_INT_ARGB);
+		Graphics2D g = img.createGraphics();
+		g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+		g.setRenderingHint(RenderingHints.KEY_STROKE_CONTROL, RenderingHints.VALUE_STROKE_PURE);
+
+		double centre = STAR_SIZE / 2.0;
+		double outer = centre - 0.75;
+		double inner = outer * 0.45;
+		Path2D.Double star = new Path2D.Double();
+		for (int i = 0; i < 10; i++)
+		{
+			double radius = i % 2 == 0 ? outer : inner;
+			double angle = -Math.PI / 2 + i * Math.PI / 5;
+			// Nudged down half a pixel: a star's points sit higher than its visual centre.
+			double x = centre + radius * Math.cos(angle);
+			double y = centre + 0.5 + radius * Math.sin(angle);
+			if (i == 0)
+			{
+				star.moveTo(x, y);
+			}
+			else
+			{
+				star.lineTo(x, y);
+			}
+		}
+		star.closePath();
+
+		if (filled)
+		{
+			g.setColor(STAR_GOLD);
+			g.fill(star);
+		}
+		else
+		{
+			g.setColor(STAR_OUTLINE);
+			g.setStroke(new BasicStroke(1f));
+			g.draw(star);
+		}
+		g.dispose();
+		return img;
 	}
 
 	private static void addHover(JPanel row, JPanel... children)
@@ -628,15 +1027,38 @@ public class IntelligenceGatheringPanel extends PluginPanel
 		repaint();
 	}
 
-	private JComponent worldsSectionHeader()
+	/** An orange section title over a rule, with an optional button at the right. */
+	private static JComponent sectionHeader(String title, JComponent action)
 	{
 		JPanel panel = leftPanel(new BorderLayout(0, 4));
-		JLabel label = new JLabel("WORLDS THIS CYCLE");
+		JLabel label = new JLabel(title);
 		label.setFont(FontManager.getRunescapeSmallFont());
 		label.setForeground(ColorScheme.BRAND_ORANGE);
-		panel.add(label, BorderLayout.NORTH);
+
+		JPanel top = leftPanel(new BorderLayout(6, 0));
+		top.add(label, BorderLayout.WEST);
+		if (action != null)
+		{
+			top.add(action, BorderLayout.EAST);
+		}
+		panel.add(top, BorderLayout.NORTH);
 		panel.add(separator(), BorderLayout.CENTER);
 		return panel;
+	}
+
+	private static JButton smallButton(String text)
+	{
+		JButton button = new JButton(text);
+		button.setFont(FontManager.getRunescapeSmallFont());
+		button.setFocusPainted(false);
+		button.setMargin(new Insets(1, 5, 1, 5));
+		return button;
+	}
+
+	private static String formatDuration(long ms)
+	{
+		long totalSeconds = Math.max(0, ms) / 1000;
+		return String.format("%d:%02d", totalSeconds / 60, totalSeconds % 60);
 	}
 
 	private static JComponent separator()
